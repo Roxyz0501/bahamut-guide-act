@@ -40,7 +40,7 @@ namespace BahamutGuide
             var patLabel=new Label {AutoSize=true};Bind(patLabel,"Pattern");controls.Controls.Add(patLabel);controls.Controls.Add(patterns);controls.Controls.Add(show);controls.Controls.Add(locked);
             controls.Controls.Add(Button("ResetGroup",()=>{var g=Selected;if(g==null)return;var s=session.Current.Setting(settings,g);s.X=g.OriginX;s.Y=g.OriginY;s.Zoom=1;s.Enabled=true;SelectGroup();Changed();}));
             var all=new FlowLayoutPanel {AutoSize=true};all.Controls.Add(Button("AllOn",()=>SetAll(true)));all.Controls.Add(Button("AllOff",()=>SetAll(false)));controls.Controls.Add(all);
-            var footer=new FlowLayoutPanel {Dock=DockStyle.Fill};footer.Controls.Add(Button("ApplyTimeline",()=>{if(session.Current!=null)foreach(var n in session.Current.Document.Notices)GroupPreview.Resolve(n.Get("image"),source.Text,images.Text);session.Apply(target.Text);Changed();Message("Applied");}));footer.Controls.Add(Button("RestoreTimeline",()=>{session.RestoreTarget();Changed();Message("Applied");}));layout.Controls.Add(footer,0,2);
+            var footer=new FlowLayoutPanel {Dock=DockStyle.Fill};footer.Controls.Add(Button("ApplyTimeline",ApplyTimeline));footer.Controls.Add(Button("RestoreTimeline",()=>{session.RestoreTarget();Changed();Message("Applied");}));layout.Controls.Add(footer,0,2);
             var srcLayout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=7,Padding=new Padding(8)};
             foreach(int h in new[]{54,54,54,42,42}) srcLayout.RowStyles.Add(new RowStyle(SizeType.Absolute,h));srcLayout.RowStyles.Add(new RowStyle(SizeType.Percent,100));srcLayout.RowStyles.Add(new RowStyle(SizeType.Absolute,70));update.Controls.Add(srcLayout);
             srcLayout.Controls.Add(PathRow("SourceFile",source,()=>Browse(source,false)),0,0);srcLayout.Controls.Add(PathRow("TargetFile",target,()=>Browse(target,false)),0,1);srcLayout.Controls.Add(PathRow("ImageFolder",images,()=>Browse(images,true)),0,2);
@@ -81,6 +81,17 @@ namespace BahamutGuide
             if(!show.Checked||Selected==null){preview.Hide();bitmap=null;return;}
             try {var s=session.Current.Setting(settings,Selected);if(redraw||bitmap==null)bitmap=preview.Render(session.Current,Selected,s,patterns.SelectedIndex,source.Text,images.Text);preview.Present(bitmap,s,locked.Checked);}
             catch(Exception ex){preview.Hide();bitmap=null;Message(ex.Message);}
+        }
+        private void ApplyTimeline()
+        {
+            if(session.Current!=null)
+            {
+                var references=session.Current.Document.Notices.Select(n=>n.Get("image")).Distinct(StringComparer.Ordinal);
+                foreach(var reference in references)GroupPreview.Resolve(reference,source.Text,images.Text);
+            }
+            session.Apply(target.Text);
+            Changed();
+            Message("Applied");
         }
         private void CheckSource()
         {

@@ -77,14 +77,19 @@ namespace BahamutGuide
                     // Use the immutable original XML attributes, never the last transform.
                     var x = Original(n, "left", 0); var y = Original(n, "top", 0); var scale = Original(n, "scale", 1);
                     if ((x == -1 || y == -1) && (s.X != group.OriginX || s.Y != group.OriginY || s.Zoom != 1)) throw new InvalidDataException("CenteredNotice");
-                    n.Changes["left"] = F(s.X + (x - group.OriginX) * s.Zoom);
-                    n.Changes["top"] = F(s.Y + (y - group.OriginY) * s.Zoom);
-                    n.Changes["scale"] = F(scale * s.Zoom);
+                    Change(n, "left", F(s.X + (x - group.OriginX) * s.Zoom));
+                    Change(n, "top", F(s.Y + (y - group.OriginY) * s.Zoom));
+                    Change(n, "scale", F(scale * s.Zoom));
                     // Respect notices disabled in the original timeline.
-                    if (!s.Enabled) n.Changes["enabled"] = "false";
+                    if (!s.Enabled) Change(n, "enabled", "false");
                 }
             }
             return Document.Render();
+        }
+        private static void Change(Notice notice, string attribute, string value)
+        {
+            // A missing attribute must still be materialized even if its default is equal.
+            if ((string)notice.Element.Attribute(attribute) != value) notice.Changes[attribute] = value;
         }
         internal double Original(Notice n, string attr, double fallback) => Notice.Number((string)n.Element.Attribute(attr), Document.Default(n, attr, fallback));
         private static string F(double d) => d.ToString("0.###", CultureInfo.InvariantCulture);
@@ -94,7 +99,6 @@ namespace BahamutGuide
         internal readonly PluginSettings Settings;
         internal GuideDocument Current { get; private set; }
         internal GuideDocument Candidate { get; private set; }
-        private string candidateHash;
         private string Baseline => Path.Combine(Settings.DataDirectory, "baseline.xml");
         internal GuideSession(PluginSettings settings)
         {
@@ -104,8 +108,10 @@ namespace BahamutGuide
         internal void CheckSource(string path)
         {
             if (Current != null && !Settings.AllowSourceUpdates) throw new InvalidOperationException("SourceDisabled");
-            Candidate = new GuideDocument(path); candidateHash = Hash(File.ReadAllBytes(path));
-            Candidate.Document.File.VerifyUnchanged();
+            Candidate = null;
+            var candidate = new GuideDocument(path);
+            candidate.Document.File.VerifyUnchanged();
+            Candidate = candidate;
         }
         internal bool SourceChanged => Current == null || Candidate == null || !File.ReadAllBytes(Baseline).SequenceEqual(File.ReadAllBytes(Candidate.Document.File.PathName));
         internal void AcceptSource()
@@ -114,7 +120,7 @@ namespace BahamutGuide
             if (Current != null && !Settings.AllowSourceUpdates) throw new InvalidOperationException("SourceDisabled");
             var path = Candidate.Document.File.PathName;
             var bytes = File.ReadAllBytes(path);
-            if (Hash(bytes) != candidateHash) throw new IOException("ExternalChange");
+            if (!Candidate.Document.File.Matches(bytes)) throw new IOException("ExternalChange");
             Directory.CreateDirectory(Settings.DataDirectory);
             if (!File.Exists(Baseline)) PluginSettings.SaveSerialized(Baseline, bytes, null);
             else if (!File.ReadAllBytes(Baseline).SequenceEqual(bytes))
@@ -133,22 +139,25 @@ namespace BahamutGuide
             target = Path.GetFullPath(target);
             if (string.Equals(target, Path.GetFullPath(Settings.SourcePath), StringComparison.OrdinalIgnoreCase) || string.Equals(target, Path.GetFullPath(Baseline), StringComparison.OrdinalIgnoreCase)) throw new IOException("SamePath");
             // Require an existing Bahamut timeline. Do not create a second active timeline.
-            var destination = new GuideDocument(target);
-            var before = File.ReadAllBytes(target);
-            if (!string.IsNullOrEmpty(Settings.LastAppliedHash) && string.Equals(target, Settings.TargetPath, StringComparison.OrdinalIgnoreCase) && Hash(before) != Settings.LastAppliedHash) throw new IOException("TargetChanged");
+            var safe = new GuideDocument(target).Document.File;
+            var hash = safe.OriginalHash;
+            if (!string.IsNullOrEmpty(Settings.LastAppliedHash) && string.Equals(target, Settings.TargetPath, StringComparison.OrdinalIgnoreCase) && hash != Settings.LastAppliedHash) throw new IOException("TargetChanged");
             var rendered = Current.Render(Settings);
-            var safe = new SafeTextFile(target, Path.Combine(Settings.DataDirectory, "Backups", "Timeline"));
-            if (!safe.Matches(before)) throw new IOException("TargetChanged");
-            if (safe.Text != rendered) Settings.LastBackup = safe.Save(rendered);
-            Settings.TargetPath = target; Settings.LastAppliedHash = Hash(File.ReadAllBytes(target));
+            if (safe.Text == rendered) safe.VerifyUnchanged();
+            else
+            {
+                // Save verifies the validated snapshot again under an exclusive lock.
+                Settings.LastBackup = safe.Save(rendered, backupDirectory: Path.Combine(Settings.DataDirectory, "Backups", "Timeline"));
+                hash = Hash(File.ReadAllBytes(target));
+            }
+            Settings.TargetPath = target; Settings.LastAppliedHash = hash;
         }
         internal void RestoreTarget()
         {
             if (string.IsNullOrWhiteSpace(Settings.LastBackup) || !File.Exists(Settings.LastBackup)) throw new IOException("NoBackup");
             var target = Settings.TargetPath;
             if (Hash(File.ReadAllBytes(target)) != Settings.LastAppliedHash) throw new IOException("TargetChanged");
-            var backup = new SafeTextFile(Settings.LastBackup, null);
-            new GuideDocument(Settings.LastBackup);
+            var backup = new GuideDocument(Settings.LastBackup).Document.File;
             var safe = new SafeTextFile(target, Path.Combine(Settings.DataDirectory, "Backups", "Timeline"));
             if (safe.OriginalHash != Settings.LastAppliedHash) throw new IOException("TargetChanged");
             var redo = safe.Save(backup.Text);

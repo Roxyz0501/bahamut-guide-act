@@ -20,7 +20,9 @@ internal static partial class Program
                 return Console.ReadLine()=="exit"?0:1;
             }
             artifacts=Path.Combine(Directory.GetCurrentDirectory(),"artifacts","tests-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(artifacts);
+            if(args.SequenceEqual(new[]{"--benchmark"})){BenchmarkGuide();return 0;}
             MapTests();
+            GuideRegressionTests();
             int mapLog=Array.IndexOf(args,"--map-log");if(mapLog>=0)ReplayMap(args[mapLog+1]);
             HostedLifecycle();TransformAndSource();UpdateSafety();SettingsPersistence();Lifecycle();UpdateTraffic();
             foreach(var lang in new[]{"en","ja","zh-CN","ko"})

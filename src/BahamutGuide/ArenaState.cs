@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 
 namespace BahamutGuide
@@ -9,6 +8,8 @@ namespace BahamutGuide
     {
         private readonly List<uint> current = new List<uint>(4);
         private readonly List<uint> next = new List<uint>(4);
+        // The UI reads the snapshot after leaving the log lock. Never mutate a published array.
+        private uint[] snapshot = Array.Empty<uint>();
         private long expires, firstMark, lastHit = -1000;
         internal int Phase { get; private set; }
         internal void Reset(int phase = 0)
@@ -16,13 +17,59 @@ namespace BahamutGuide
             Phase = phase;
             current.Clear();
             next.Clear();
+            snapshot = Array.Empty<uint>();
             lastHit = -1000;
             expires = 0;
         }
         internal uint[] Targets(long now)
         {
-            if (now >= expires) { current.Clear(); next.Clear(); }
-            return current.ToArray();
+            Expire(now);
+            return snapshot ?? (snapshot = current.ToArray());
+        }
+        private void Expire(long now)
+        {
+            if (expires == 0 || now < expires) return;
+            current.Clear();
+            next.Clear();
+            snapshot = Array.Empty<uint>();
+            expires = 0;
+        }
+
+        // ACT and network actions have long payloads. Scan only as far as the required fields.
+        private static int Advance(string raw, char separator, int start, int fields)
+        {
+            for (int i = 0; i < fields; i++)
+            {
+                int end = raw.IndexOf(separator, start);
+                if (end < 0) return -1;
+                start = end + 1;
+            }
+            return start;
+        }
+        private static bool Space(char c) => c == ' ' || (c >= '\t' && c <= '\r');
+        private static bool ReadHex(string raw, char separator, int start, out uint value)
+        {
+            value = 0;
+            if (start < 0) return false;
+            int i = start;
+            while (i < raw.Length && Space(raw[i])) i++;
+            int digits = i;
+            while (i < raw.Length)
+            {
+                char c = raw[i];
+                int digit;
+                if (c >= '0' && c <= '9') digit = c - '0';
+                else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+                else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+                else break;
+                if (value > 0x0fffffff) return false;
+                value = (value << 4) | (uint)digit;
+                i++;
+            }
+            if (i == digits) return false;
+            while (i < raw.Length && Space(raw[i])) i++;
+            while (i < raw.Length && raw[i] == '\0') i++;
+            return i == raw.Length || raw[i] == separator;
         }
         internal void Observe(string raw, long now)
         {
@@ -32,36 +79,51 @@ namespace BahamutGuide
             if (raw.Length < start + 3) return;
             char separator = raw[start+2];
             if (separator != ':' && separator != '|') return;
-            string type = raw.Substring(start,2);
+            char first = raw[start], second = raw[start+1];
             bool network = separator == '|';
-            bool marker = type == (network ? "27" : "1B");
-            bool cast = type == (network ? "20" : "14");
-            bool action = network ? type=="21" || type=="22" : type=="15" || type=="16";
+            bool marker = network ? first == '2' && second == '7' : first == '1' && second == 'B';
+            bool cast = network ? first == '2' && second == '0' : first == '1' && second == '4';
+            bool action = network ? first == '2' && (second == '1' || second == '2')
+                                  : first == '1' && (second == '5' || second == '6');
             if (!marker && !cast && !action)
             {
-                if ((type=="33" || type=="21") && (raw.Contains("40000010") || raw.Contains("4000000F"))) Reset();
+                if (((first == '3' && second == '3') || (first == '2' && second == '1')) &&
+                    (raw.Contains("40000010") || raw.Contains("4000000F"))) Reset();
                 return;
             }
             if (marker && Phase != 7 && Phase != 0) return;
-            string[] fields = raw.Substring(start).Split(new[]{separator}, 9);
+            int actor = network ? Advance(raw, separator, start + 3, 1) : start + 3;
+            if (actor < 0) return;
             if (marker)
             {
-                int actor = network ? 2 : 1, icon = network ? 6 : 5;
+                int icon = Advance(raw, separator, actor, 4);
                 uint id;
-                if (fields.Length <= icon || fields[icon] != "0028" || !uint.TryParse(fields[actor],NumberStyles.HexNumber,CultureInfo.InvariantCulture,out id)) return;
-                if (now >= expires) { current.Clear(); next.Clear(); }
+                if (icon < 0 || raw.Length - icon < 4 || string.CompareOrdinal(raw, icon, "0028", 0, 4) != 0 ||
+                    (icon + 4 < raw.Length && raw[icon + 4] != separator) || !ReadHex(raw, separator, actor, out id)) return;
+                Expire(now);
                 if (current.Contains(id) || next.Contains(id)) return;
                 // New icons can precede the previous wave's damage. A dead player may leave a wave short.
                 if (current.Count == 0) firstMark = now;
                 var group = current.Count < 4 && now - firstMark < 1800 ? current : next;
-                if (group.Count < 4) group.Add(id);
+                if (group.Count < 4)
+                {
+                    group.Add(id);
+                    if (group == current) snapshot = null;
+                }
                 expires = now + 12000;
                 return;
             }
-            int abilityField = network ? 4 : cast && fields.Length>1 && fields[1].Length==4 ? 1 : 3;
-            if (fields.Length <= abilityField) return;
-            int ability;
-            if (!int.TryParse(fields[abilityField], NumberStyles.HexNumber,CultureInfo.InvariantCulture,out ability)) return;
+            int abilityField = actor;
+            if (!network && cast)
+            {
+                // ACT's short cast starts with the ability instead of an actor ID.
+                int end = raw.IndexOf(separator, actor);
+                if ((end < 0 ? raw.Length : end) - actor != 4) abilityField = Advance(raw, separator, actor, 2);
+            }
+            else abilityField = Advance(raw, separator, actor, 2);
+            uint parsed;
+            if (!ReadHex(raw, separator, abilityField, out parsed)) return;
+            int ability = unchecked((int)parsed);
             int phase = ability >= 0x26E2 && ability <= 0x26E7 ? 3 + ability - 0x26E2 :
                 ability == 0x26E8 ? 9 : ability == 0x26F2 || ability == 0x26E9 ? 10 :
                 Phase <= 2 && (ability == 0x26B8 || ability == 0x26C2) ? 2 :
@@ -71,6 +133,7 @@ namespace BahamutGuide
             if ((Phase == 7 || Phase == 0) && action && ability == 0x26D9 && now-lastHit > 800)
             {
                 current.Clear(); current.AddRange(next); next.Clear();
+                snapshot = null;
                 firstMark = now;
                 lastHit = now;
             }
